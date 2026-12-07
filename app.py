@@ -7,9 +7,12 @@ Run with:
 Page 1 (Kitchen Map): interactive map + details for any kitchen you click.
 Page 2 (Insights & Compare): what kitchens offer, what they cost, and a
 side-by-side comparison of up to three kitchens.
+Page 3 (Regions & Cost): Boston against four focus regions, with cost of
+living and commercial rent from Data/Raw/area_costs.csv.
 """
 
 import html
+from datetime import datetime
 
 import numpy as np
 import pandas as pd
@@ -20,10 +23,16 @@ import streamlit as st
 from kitchen_data import (
     COVERAGE_FIELDS,
     FEATURE_COLUMNS,
+    FOCUS_AREAS,
+    FOCUS_RADIUS_MILES,
     LEASE_COLUMNS,
+    MIN_KITCHENS_FOR_STAT,
+    RAW_XLSX,
     SERVICE_COLUMNS,
     apply_filters,
+    load_area_costs,
     load_kitchens,
+    region_summary,
 )
 
 # ---------------------------------------------------------------------------
@@ -59,11 +68,12 @@ st.markdown(
 
 
 @st.cache_data(show_spinner="Loading kitchen data...")
-def get_data() -> pd.DataFrame:
-    return load_kitchens()
+def get_data() -> tuple[pd.DataFrame, pd.DataFrame]:
+    costs = load_area_costs()
+    return load_kitchens(costs=costs), costs
 
 
-df = get_data()
+df, area_costs = get_data()
 
 
 # ---------------------------------------------------------------------------
@@ -131,7 +141,7 @@ df["sqft_label"] = df.apply(sqft_label, axis=1)
 
 
 # ---------------------------------------------------------------------------
-# Sidebar filters (apply to both pages)
+# Sidebar filters (apply to all pages)
 # ---------------------------------------------------------------------------
 with st.sidebar:
     st.header("Filters")
@@ -202,15 +212,17 @@ def map_zoom(lat: pd.Series, lon: pd.Series) -> tuple[dict, float]:
     return center, zoom
 
 
-def build_map(data: pd.DataFrame, color_by: str) -> go.Figure:
+def build_map(data: pd.DataFrame, color_by: str, height: int = 560,
+              click_hint: bool = True) -> go.Figure:
     hover = (
         "<b>%{customdata[1]}</b><br>"
         "%{customdata[2]}<br><br>"
         "Size: %{customdata[3]}<br>"
         "Pricing: %{customdata[4]}<br>"
         "Features listed: %{customdata[5]}<br>"
-        "Services listed: %{customdata[6]}<br>"
-        "<i>Click for full details</i><extra></extra>"
+        "Services listed: %{customdata[6]}"
+        + ("<br><i>Click for full details</i>" if click_hint else "")
+        + "<extra></extra>"
     )
     custom = data[
         ["kitchen_id", "name", "location_label", "sqft_label", "price_label",
@@ -256,7 +268,7 @@ def build_map(data: pd.DataFrame, color_by: str) -> go.Figure:
     fig.update_layout(
         map=dict(style="carto-positron", center=center, zoom=zoom),
         margin=dict(l=0, r=0, t=0, b=0),
-        height=560,
+        height=height,
         hoverlabel=dict(bgcolor="white", font_size=13, font_color="#191919"),
     )
     return fig
@@ -553,11 +565,265 @@ def insights_page() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Page 3: Regions & Cost
+# ---------------------------------------------------------------------------
+def md_safe(text: str) -> str:
+    """Stop Streamlit reading pairs of dollar signs as a math formula."""
+    return text.replace("$", "\\$")
+
+
+def stat(value, n: int, formatter) -> str:
+    """A median with its sample size, or why there isn't one."""
+    if n == 0:
+        return "Not listed"
+    if pd.isna(value):
+        return f"Too few (n={n})"
+    return f"{formatter(value)} (n={n})"
+
+
+def comparison_table(summaries: dict) -> pd.DataFrame:
+    columns = {}
+    for area, s in summaries.items():
+        columns[FOCUS_AREAS[area]] = {
+            "Kitchens": str(s["kitchens"]),
+            "Median starting hourly rate": stat(
+                s["hourly"], s["hourly_n"], lambda v: money(v, "/hr")),
+            "Median starting monthly rate": stat(
+                s["monthly"], s["monthly_n"], lambda v: money(v, "/mo")),
+            "Median sq ft": stat(s["sqft"], s["sqft_n"], lambda v: f"{v:,.0f}"),
+            "With 24/7 access": (
+                f"{s['access_24_7']:.0f}% (n={s['kitchens']})"
+                if pd.notna(s["access_24_7"]) else
+                f"Too few (n={s['kitchens']})" if s["kitchens"] else "—"),
+            "Most common features": ", ".join(
+                f"{name} ({n})" for name, n in s["top_features"]) or "—",
+            "Most common services": ", ".join(
+                f"{name} ({n})" for name, n in s["top_services"]) or "—",
+        }
+    return pd.DataFrame(columns)
+
+
+def region_detail(area: str, data: pd.DataFrame, summary: dict) -> None:
+    if not (df["focus_region"] == area).any():
+        st.info(f"{FOCUS_AREAS[area]}: no kitchens in the data yet.")
+        return
+    if data.empty:
+        empty_state()
+        return
+    if len(data) < MIN_KITCHENS_FOR_STAT:
+        st.warning(f"Only {len(data)} matching kitchen(s) here, too few to summarize.")
+
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Kitchens", summary["kitchens"])
+    for column, label, key, formatter in (
+        (c2, "Median starting rate", "hourly", lambda v: money(v, "/hr")),
+        (c3, "Median monthly rate", "monthly", lambda v: money(v, "/mo")),
+        (c4, "Median sq ft", "sqft", lambda v: f"{v:,.0f}"),
+    ):
+        value = summary[key]
+        column.metric(label, formatter(value) if pd.notna(value) else "—")
+        column.caption(f"{summary[key + '_n']} of {len(data)} kitchens list one")
+    share = summary["access_24_7"]
+    c5.metric("Offer 24/7 access", f"{share:.0f}%" if pd.notna(share) else "—")
+
+    left, right = st.columns([1.4, 1])
+    with left:
+        mapped = data[data["latitude"].notna()]
+        if mapped.empty:
+            st.info("None of the matching kitchens have map coordinates yet.")
+        else:
+            st.plotly_chart(
+                build_map(mapped, "Single color", height=360, click_hint=False),
+                use_container_width=True,
+                key=f"region_map_{area}",
+                config={"scrollZoom": True, "displaylogo": False},
+            )
+            if len(mapped) < len(data):
+                st.caption(f"{len(data) - len(mapped)} kitchen(s) without coordinates "
+                           "are counted but not mapped.")
+    with right:
+        for title, key in (("Most common features", "top_features"),
+                           ("Most common services", "top_services")):
+            st.markdown(f'<p class="detail-label">{title}</p>', unsafe_allow_html=True)
+            labels = [f"{name} · {n} of {len(data)}" for name, n in summary[key]]
+            st.markdown(chips(labels) if labels else "Not listed", unsafe_allow_html=True)
+
+
+def area_bar(values: pd.Series, formatter, axis_title: str) -> go.Figure:
+    """One horizontal bar per focus area; the Boston baseline is orange."""
+    labels = [FOCUS_AREAS[a] for a in values.index]
+    fig = go.Figure(go.Bar(
+        x=values.fillna(0), y=labels, orientation="h",
+        marker=dict(color=[ORANGE if a == "Boston" else BLUE for a in values.index],
+                    cornerradius=4),
+        text=[formatter(v) if pd.notna(v) else "No figure yet" for v in values],
+        textposition="outside",
+        hovertemplate="<b>%{y}</b><br>%{text}<extra></extra>",
+    ))
+    top = values.max() if values.notna().any() else 1
+    fig.update_xaxes(range=[0, top * 1.25], title=axis_title)
+    fig.update_yaxes(autorange="reversed")
+    return style_fig(fig, 300)
+
+
+def cost_source_caption(prefix: str) -> None:
+    """List where each area's figure came from, straight from area_costs.csv."""
+    lines = []
+    for area, row in area_costs.iterrows():
+        source, url, date = (row[f"{prefix}_{c}"]
+                             for c in ("source", "source_url", "as_of_date"))
+        if source in ("", "TODO"):
+            lines.append(f"- **{area}:** TODO, no sourced figure yet.")
+            continue
+        link = f" ([link]({url}))" if url.startswith("http") else ""
+        lines.append(f"- **{area}:** {source}, as of {date or 'date TODO'}{link}")
+    st.caption(md_safe("\n".join(lines)))
+
+
+def rate_comparison(summaries: dict) -> go.Figure:
+    labels = [FOCUS_AREAS[a] for a in summaries]
+    fig = go.Figure()
+    for key, name, color in (("hourly", "Listed rate", BLUE),
+                             ("hourly_adjusted", "Cost-of-living adjusted", ORANGE)):
+        text = []
+        for s in summaries.values():
+            n = s[f"{key}_n"]
+            if pd.notna(s[key]):
+                text.append(f"${s[key]:,.2f} (n={n})")
+            else:
+                text.append(f"{name}: too few rates (n={n})")
+        fig.add_trace(go.Bar(
+            x=[0 if pd.isna(s[key]) else s[key] for s in summaries.values()],
+            y=labels, orientation="h", name=name,
+            marker=dict(color=color, cornerradius=4),
+            text=text, textposition="outside",
+            hovertemplate="<b>%{y}</b><br>" + name + ": %{text}<extra></extra>",
+        ))
+    top = max([s[k] for s in summaries.values() for k in ("hourly", "hourly_adjusted")
+               if pd.notna(s[k])], default=1)
+    fig.update_xaxes(range=[0, top * 1.5], tickprefix="$",
+                     title="Median starting rate ($/hr)")
+    fig.update_yaxes(autorange="reversed")
+    style_fig(fig, 420)
+    fig.update_layout(barmode="group", showlegend=True, legend=dict(
+        orientation="h", yanchor="bottom", y=1.01, x=0, traceorder="normal"))
+    return fig
+
+
+def region_table(data: pd.DataFrame) -> None:
+    show = data.sort_values("name")[[
+        "name", "location_label", "hourly_rate_min", "hourly_rate_col_adjusted",
+        "monthly_rate_min", "sqft_min", "kitchen_monthly_cost_per_sqft",
+    ]].rename(columns={
+        "name": "Kitchen", "location_label": "Location",
+        "hourly_rate_min": "Listed $/hr",
+        "hourly_rate_col_adjusted": "Adjusted $/hr",
+        "monthly_rate_min": "Starting $/mo", "sqft_min": "Sq ft",
+        "kitchen_monthly_cost_per_sqft": "Rough $/sq ft/mo",
+    })
+    st.dataframe(
+        show, hide_index=True, use_container_width=True,
+        column_config={
+            "Listed $/hr": st.column_config.NumberColumn(format="$%.2f"),
+            "Adjusted $/hr": st.column_config.NumberColumn(format="$%.2f"),
+            "Starting $/mo": st.column_config.NumberColumn(format="$%.0f"),
+            "Sq ft": st.column_config.NumberColumn(format="%d"),
+            "Rough $/sq ft/mo": st.column_config.NumberColumn(format="$%.2f"),
+        },
+    )
+    st.caption(
+        "'None' means the listing doesn't give that value. **Rough** cost per "
+        "sq ft is the starting monthly rate divided by the listed sq ft, which is "
+        "often the whole facility rather than the rented space, so it can badly "
+        "understate the real cost."
+    )
+
+
+def regions_page() -> None:
+    st.title("Regions & Cost")
+    st.caption(
+        f"Boston compared with four focus regions. Metro areas are everything within "
+        f"{FOCUS_RADIUS_MILES} miles of downtown; Texas is the whole state. "
+        "Sidebar filters apply."
+    )
+    by_area = {area: filtered[filtered["focus_region"] == area] for area in FOCUS_AREAS}
+    summaries = {area: region_summary(data) for area, data in by_area.items()}
+
+    area = st.segmented_control(
+        "Region", list(FOCUS_AREAS), default="Boston", format_func=FOCUS_AREAS.get,
+        key="region_pick",
+    ) or "Boston"
+    region_detail(area, by_area[area], summaries[area])
+
+    st.divider()
+    st.subheader("All five regions side by side")
+    st.table(comparison_table(summaries))
+    st.caption(
+        f"n is the number of kitchens behind each figure. Figures based on fewer than "
+        f"{MIN_KITCHENS_FOR_STAT} are hidden. Features and services are only counted "
+        f"when a listing mentions them. {(filtered['focus_region'] == 'Other').sum()} "
+        "matching kitchen(s) fall outside all five areas."
+    )
+
+    st.divider()
+    st.header("Cost & Standard of Living")
+    a, b = st.columns(2)
+    with a:
+        st.subheader("Commercial rent per sq ft")
+        st.plotly_chart(
+            area_bar(area_costs["commercial_rent_per_sqft_year"],
+                     lambda v: f"${v:,.2f}", "Asking rent ($ per sq ft per year)"),
+            use_container_width=True,
+        )
+        types = sorted(set(area_costs["rent_type"]) - {"", "TODO"})
+        if types:
+            st.caption("Space type: " + "; ".join(types) + ". Market boundaries differ "
+                       f"from the {FOCUS_RADIUS_MILES}-mile areas. These are market "
+                       "rents, not kitchen prices, and sidebar filters don't change them.")
+        cost_source_caption("rent")
+    with b:
+        st.subheader("Cost of living")
+        fig = area_bar(area_costs["cost_of_living_index"], lambda v: f"{v:.1f}",
+                       "Regional Price Parity (US average = 100)")
+        # labels at the base of each bar so the US-average line never crosses them
+        fig.update_traces(textposition="inside", insidetextanchor="start")
+        fig.add_vline(x=100, line=dict(color=GRAY, dash="dot", width=2),
+                      annotation_text="US average", annotation_position="top")
+        fig.update_layout(margin=dict(t=30))
+        st.plotly_chart(fig, use_container_width=True)
+        st.caption("Metro-area figures (state figure for Texas). Sidebar filters "
+                   "don't change them.")
+        cost_source_caption("col")
+
+    st.subheader("Hourly rates: listed vs. cost-of-living adjusted")
+    st.plotly_chart(rate_comparison(summaries), use_container_width=True)
+    saved = datetime.fromtimestamp(RAW_XLSX.stat().st_mtime)
+    years = sorted(set(area_costs["col_as_of_date"]) - {"", "TODO"})
+    st.caption(
+        f"Rates: Commissary Kitchen spreadsheet (file last saved {saved:%b %d, %Y}). "
+        f"Cost of living: BEA Regional Price Parities, {', '.join(years) or 'date TODO'}. "
+        "Adjusted rate = listed rate ÷ (index ÷ 100). One index is applied to every "
+        "kitchen in an area, including those just outside the official metro boundary."
+    )
+
+    st.subheader(f"Kitchen costs: {FOCUS_AREAS[area]}")
+    if by_area[area].empty:
+        if (df["focus_region"] == area).any():
+            empty_state()
+        else:
+            st.info("No kitchens in the data yet.")
+    else:
+        region_table(by_area[area])
+
+
+# ---------------------------------------------------------------------------
 # Navigation
 # ---------------------------------------------------------------------------
 nav = st.navigation([
     st.Page(map_page, title="Kitchen Map", icon=":material/map:", default=True),
     st.Page(insights_page, title="Insights & Compare", icon=":material/insights:",
             url_path="insights"),
+    st.Page(regions_page, title="Regions & Cost", icon=":material/payments:",
+            url_path="regions"),
 ])
 nav.run()

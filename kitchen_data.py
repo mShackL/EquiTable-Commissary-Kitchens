@@ -19,6 +19,46 @@ PROJECT_DIR = Path(__file__).resolve().parent
 RAW_XLSX = PROJECT_DIR / "Data" / "Raw" / "Commissary_Kitchen_2.xlsx"
 COORDS_CSV = PROJECT_DIR / "Data" / "Processed" / "kitchen_coordinates.csv"
 MANUAL_COORDS_CSV = PROJECT_DIR / "Data" / "Raw" / "manual_coordinates.csv"
+AREA_COSTS_CSV = PROJECT_DIR / "Data" / "Raw" / "area_costs.csv"
+
+# ---------------------------------------------------------------------------
+# Focus regions (Boston is the baseline the others are compared against)
+# ---------------------------------------------------------------------------
+FOCUS_RADIUS_MILES = 50  # applies to every metro area below
+
+METRO_CENTERS = {  # downtown (latitude, longitude)
+    "Boston": (42.3601, -71.0589),
+    "New York City": (40.7128, -74.0060),
+    "Chicago": (41.8781, -87.6298),
+    "SF Bay Area": (37.7749, -122.4194),
+}
+
+# Only used for kitchens without coordinates: (state, city names in the address).
+FALLBACK_CITIES = {
+    "Boston": ("Massachusetts", [
+        "Boston", "Cambridge", "Somerville", "Brookline", "Quincy", "Newton",
+    ]),
+    "New York City": ("New York", [
+        "New York", "Brooklyn", "Bronx", "Queens", "Staten Island", "Long Island City",
+    ]),
+    "Chicago": ("Illinois", ["Chicago", "Evanston", "Oak Park"]),
+    "SF Bay Area": ("California", [
+        "San Francisco", "Oakland", "Berkeley", "Emeryville", "San Jose",
+        "Hayward", "Richmond",
+    ]),
+}
+
+# Display order and page labels. Texas is the whole state, not a radius.
+FOCUS_AREAS = {
+    "Boston": "Boston (baseline)",
+    "New York City": "Northeast: New York City",
+    "Texas": "South: Texas",
+    "Chicago": "Midwest: Chicago",
+    "SF Bay Area": "West: SF Bay Area",
+}
+
+# Medians and percentages are hidden when fewer kitchens than this have a value.
+MIN_KITCHENS_FOR_STAT = 3
 
 STATE_ABBR = {
     "Alabama": "AL", "Alaska": "AK", "Arizona": "AZ", "Arkansas": "AR",
@@ -367,8 +407,115 @@ def attach_coordinates(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def load_kitchens(path: Path = RAW_XLSX) -> pd.DataFrame:
-    return attach_coordinates(clean_kitchens(load_raw(path)))
+def miles_between(lat, lon, center: tuple[float, float]):
+    """Straight-line (haversine) distance in miles from each point to `center`."""
+    lat1, lon1 = np.radians(lat), np.radians(lon)
+    lat2, lon2 = np.radians(center[0]), np.radians(center[1])
+    a = (np.sin((lat2 - lat1) / 2) ** 2
+         + np.cos(lat1) * np.cos(lat2) * np.sin((lon2 - lon1) / 2) ** 2)
+    return 3958.8 * 2 * np.arcsin(np.sqrt(a))
+
+
+def assign_focus_region(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Add `focus_region`: Texas by state; metros by distance from downtown (the
+    nearest one if a large radius makes two overlap); city names in the address
+    for kitchens without coordinates; everything else is "Other".
+    """
+    df = df.copy()
+    distances = pd.DataFrame(
+        {area: miles_between(df["latitude"], df["longitude"], center)
+         for area, center in METRO_CENTERS.items()},
+        index=df.index,
+    )
+    within = distances.where(distances <= FOCUS_RADIUS_MILES)
+
+    region = pd.Series("Other", index=df.index)
+    has_match = within.notna().any(axis=1)
+    region[has_match] = within[has_match].idxmin(axis=1)
+
+    for area, (state, cities) in FALLBACK_CITIES.items():
+        names = "|".join(re.escape(c) for c in cities)
+        in_city = df["address"].str.contains(
+            rf"(?:^|,)\s*(?:{names})\s*(?:,|$)", case=False, regex=True
+        )
+        region[df["latitude"].isna() & (df["state"] == state) & in_city] = area
+
+    region[df["state"] == "Texas"] = "Texas"
+    df["focus_region"] = region
+    return df
+
+
+def load_area_costs(path: Path = AREA_COSTS_CSV) -> pd.DataFrame:
+    """
+    Cost of living and commercial rent for each focus area, indexed by area.
+    Blank or TODO numbers become NaN. The source, source_url and as_of_date
+    cells hold two entries, "cost of living | rent", which are split here.
+    """
+    costs = pd.read_csv(path, dtype=str).fillna("")
+    unknown = set(costs["area"]) - set(FOCUS_AREAS)
+    if unknown or costs["area"].duplicated().any():
+        raise ValueError(
+            f"{path.name}: 'area' must be unique and one of {list(FOCUS_AREAS)}; "
+            f"got {costs['area'].tolist()}"
+        )
+    costs = costs.set_index("area").reindex(list(FOCUS_AREAS)).fillna("")
+
+    for column in ("cost_of_living_index", "commercial_rent_per_sqft_year"):
+        text = costs[column].str.strip().replace({"TODO": ""})
+        costs[column] = pd.to_numeric(text.replace("", np.nan))  # typos raise
+
+    for column in ("source", "source_url", "as_of_date"):
+        parts = costs[column].str.split("|", n=1)
+        costs[f"col_{column}"] = parts.str[0].fillna("").str.strip()
+        costs[f"rent_{column}"] = parts.str[1].fillna("").str.strip()
+    return costs
+
+
+def attach_area_costs(df: pd.DataFrame, costs: pd.DataFrame) -> pd.DataFrame:
+    """Join area costs by focus_region and add the two cost measures."""
+    df = df.copy()
+    for column in ("cost_of_living_index", "commercial_rent_per_sqft_year"):
+        df[column] = df["focus_region"].map(costs[column]).astype(float)
+
+    # Rough: the listed sq ft is often the whole facility, not the rented space.
+    df["kitchen_monthly_cost_per_sqft"] = df["monthly_rate_min"] / df["sqft_min"]
+    # The starting hourly rate in "national average" dollars.
+    df["hourly_rate_col_adjusted"] = (
+        df["hourly_rate_min"] / (df["cost_of_living_index"] / 100)
+    )
+    return df
+
+
+def load_kitchens(path: Path = RAW_XLSX, costs: pd.DataFrame | None = None) -> pd.DataFrame:
+    df = attach_coordinates(clean_kitchens(load_raw(path)))
+    if costs is None:
+        costs = load_area_costs()
+    return attach_area_costs(assign_focus_region(df), costs)
+
+
+def region_summary(data: pd.DataFrame) -> dict:
+    """
+    Headline numbers for one group of kitchens. Each median or share is NaN when
+    it would rest on fewer than MIN_KITCHENS_FOR_STAT kitchens.
+    """
+    summary = {"kitchens": len(data)}
+    for key, column in (
+        ("hourly", "hourly_rate_min"),
+        ("hourly_adjusted", "hourly_rate_col_adjusted"),
+        ("monthly", "monthly_rate_min"),
+        ("sqft", "sqft_min"),
+    ):
+        values = data[column].dropna()
+        summary[f"{key}_n"] = len(values)
+        summary[key] = values.median() if len(values) >= MIN_KITCHENS_FOR_STAT else np.nan
+
+    enough = len(data) >= MIN_KITCHENS_FOR_STAT
+    summary["access_24_7"] = data["24/7 Access"].mean() * 100 if enough else np.nan
+    for key, columns in (("top_features", FEATURE_COLUMNS), ("top_services", SERVICE_COLUMNS)):
+        counts = data[columns].sum().sort_values(ascending=False, kind="stable")
+        summary[key] = [(name, int(n)) for name, n in counts.head(3).items() if n > 0]
+    return summary
 
 
 # ---------------------------------------------------------------------------
