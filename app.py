@@ -572,13 +572,11 @@ def md_safe(text: str) -> str:
     return text.replace("$", "\\$")
 
 
-def stat(value, n: int, formatter) -> str:
-    """A median with its sample size, or why there isn't one."""
-    if n == 0:
-        return "Not listed"
+def stat(value, formatter) -> str:
+    """A formatted median, or "Not listed" when fewer than MIN_KITCHENS_FOR_STAT kitchens back it."""
     if pd.isna(value):
-        return f"Too few (n={n})"
-    return f"{formatter(value)} (n={n})"
+        return "Not listed"
+    return formatter(value)
 
 
 def comparison_table(summaries: dict) -> pd.DataFrame:
@@ -587,14 +585,11 @@ def comparison_table(summaries: dict) -> pd.DataFrame:
         columns[FOCUS_AREAS[area]] = {
             "Kitchens": str(s["kitchens"]),
             "Median starting hourly rate": stat(
-                s["hourly"], s["hourly_n"], lambda v: money(v, "/hr")),
+                s["hourly"], lambda v: money(v, "/hr")),
             "Median starting monthly rate": stat(
-                s["monthly"], s["monthly_n"], lambda v: money(v, "/mo")),
-            "Median sq ft": stat(s["sqft"], s["sqft_n"], lambda v: f"{v:,.0f}"),
-            "With 24/7 access": (
-                f"{s['access_24_7']:.0f}% (n={s['kitchens']})"
-                if pd.notna(s["access_24_7"]) else
-                f"Too few (n={s['kitchens']})" if s["kitchens"] else "—"),
+                s["monthly"], lambda v: money(v, "/mo")),
+            "Median sq ft": stat(s["sqft"], lambda v: f"{v:,.0f}"),
+            "With 24/7 access": stat(s["access_24_7"], lambda v: f"{v:.0f}%"),
             "Most common features": ", ".join(
                 f"{name} ({n})" for name, n in s["top_features"]) or "—",
             "Most common services": ", ".join(
@@ -666,18 +661,75 @@ def area_bar(values: pd.Series, formatter, axis_title: str) -> go.Figure:
     return style_fig(fig, 300)
 
 
-def cost_source_caption(prefix: str) -> None:
-    """List where each area's figure came from, straight from area_costs.csv."""
+def rent_range_chart(costs: pd.DataFrame) -> go.Figure:
+    """A low-to-high bar for each focus area, with the midpoint of the range marked."""
+    labels = [FOCUS_AREAS[a] for a in costs.index]
+    low = costs["rent_low_per_sqft_year"]
+    high = costs["rent_high_per_sqft_year"]
+    mid = costs["rent_mid_per_sqft_year"]
+    text = [
+        f"{money(lo)}–{money(hi)} (midpoint {money(m)})" if pd.notna(m) else "No figure yet"
+        for lo, hi, m in zip(low, high, mid)
+    ]
+    fig = go.Figure()
+    fig.add_trace(go.Bar(
+        base=low.fillna(0), x=(high - low).fillna(0), y=labels, orientation="h",
+        name="Low to high",
+        marker=dict(color=[ORANGE if a == "Boston" else BLUE for a in costs.index],
+                    cornerradius=4),
+        text=text, textposition="outside",
+        hovertemplate="<b>%{y}</b><br>%{text}<extra></extra>",
+    ))
+    fig.add_trace(go.Scatter(
+        x=mid, y=labels, mode="markers", name="Midpoint of range",
+        marker=dict(symbol="diamond", size=11, color="white",
+                    line=dict(color="#191919", width=1.5)),
+        customdata=[money(m) if pd.notna(m) else "" for m in mid],
+        hovertemplate="<b>%{y}</b><br>Midpoint of range: %{customdata}<extra></extra>",
+    ))
+    top = high.max() if high.notna().any() else 1
+    fig.update_xaxes(range=[0, top * 1.5], tickprefix="$",
+                     title="Rent ($ per sq ft per year)")
+    fig.update_yaxes(autorange="reversed")
+    style_fig(fig, 340)
+    fig.update_layout(showlegend=True, legend=dict(
+        orientation="h", yanchor="bottom", y=1.01, x=0))
+    return fig
+
+
+def sources_and_notes(summaries: dict) -> None:
+    """Every source for the cost section, one line per area, from area_costs.csv."""
     lines = []
     for area, row in area_costs.iterrows():
-        source, url, date = (row[f"{prefix}_{c}"]
-                             for c in ("source", "source_url", "as_of_date"))
-        if source in ("", "TODO"):
-            lines.append(f"- **{area}:** TODO, no sourced figure yet.")
-            continue
-        link = f" ([link]({url}))" if url.startswith("http") else ""
-        lines.append(f"- **{area}:** {source}, as of {date or 'date TODO'}{link}")
-    st.caption(md_safe("\n".join(lines)))
+        parts = []
+        for prefix, title in (("col", "Cost of living"), ("rent", "Rent")):
+            source, url, date = (row[f"{prefix}_{c}"]
+                                 for c in ("source", "source_url", "as_of_date"))
+            link = f" ([link]({url}))" if url.startswith("http") else ""
+            parts.append(f"{title}: {source or 'source TODO'}, "
+                         f"as of {date or 'TODO'}{link}")
+        lines.append(f"- **{area}:** " + " · ".join(parts))
+
+    base_lines = [
+        f"- **{FOCUS_AREAS[area]}:** {s['kitchens']} kitchens "
+        f"(starting hourly rate: {s['hourly_n']}, starting monthly rate: {s['monthly_n']}, "
+        f"sq ft: {s['sqft_n']}; 24/7 access: {s['kitchens']})"
+        for area, s in summaries.items()
+    ]
+    saved = datetime.fromtimestamp(RAW_XLSX.stat().st_mtime)
+    with st.expander("Sources & notes"):
+        st.markdown(md_safe("\n".join(lines)))
+        st.markdown("**Kitchens behind each region's figures** (after sidebar filters)")
+        st.markdown("\n".join(base_lines))
+        st.markdown(md_safe(
+            f"- Kitchen rates: Commissary Kitchen spreadsheet, file last saved {saved:%b %d, %Y}.\n"
+            "- Rent ranges are market figures, not kitchen prices. The type of space and "
+            "lease basis behind them are not recorded yet, so compare regions with care.\n"
+            "- Midpoint of range = (low + high) ÷ 2. It is not an average of actual rents.\n"
+            "- Adjusted rate = listed rate ÷ (cost of living index ÷ 100). One index "
+            "applies to every kitchen in an area.\n"
+            "- Sidebar filters change the kitchen figures, not rent or cost of living."
+        ))
 
 
 def rate_comparison(summaries: dict) -> go.Figure:
@@ -685,13 +737,10 @@ def rate_comparison(summaries: dict) -> go.Figure:
     fig = go.Figure()
     for key, name, color in (("hourly", "Listed rate", BLUE),
                              ("hourly_adjusted", "Cost-of-living adjusted", ORANGE)):
-        text = []
-        for s in summaries.values():
-            n = s[f"{key}_n"]
-            if pd.notna(s[key]):
-                text.append(f"${s[key]:,.2f} (n={n})")
-            else:
-                text.append(f"{name}: too few rates (n={n})")
+        text = [
+            f"${s[key]:,.2f}" if pd.notna(s[key]) else f"{name}: not listed"
+            for s in summaries.values()
+        ]
         fig.add_trace(go.Bar(
             x=[0 if pd.isna(s[key]) else s[key] for s in summaries.values()],
             y=labels, orientation="h", name=name,
@@ -743,7 +792,7 @@ def regions_page() -> None:
     st.title("Regions & Cost")
     st.caption(
         f"Boston compared with four focus regions. Metro areas are everything within "
-        f"{FOCUS_RADIUS_MILES} miles of downtown; Texas is the whole state. "
+        f"{FOCUS_RADIUS_MILES} miles of downtown. "
         "Sidebar filters apply."
     )
     by_area = {area: filtered[filtered["focus_region"] == area] for area in FOCUS_AREAS}
@@ -759,52 +808,29 @@ def regions_page() -> None:
     st.subheader("All five regions side by side")
     st.table(comparison_table(summaries))
     st.caption(
-        f"n is the number of kitchens behind each figure. Figures based on fewer than "
-        f"{MIN_KITCHENS_FOR_STAT} are hidden. Features and services are only counted "
+        f"Figures based on fewer than {MIN_KITCHENS_FOR_STAT} kitchens show "
+        f"\"Not listed\". Kitchen counts are in Sources & notes. Features and services are only counted "
         f"when a listing mentions them. {(filtered['focus_region'] == 'Other').sum()} "
         "matching kitchen(s) fall outside all five areas."
     )
 
     st.divider()
     st.header("Cost & Standard of Living")
-    a, b = st.columns(2)
-    with a:
-        st.subheader("Commercial rent per sq ft")
-        st.plotly_chart(
-            area_bar(area_costs["commercial_rent_per_sqft_year"],
-                     lambda v: f"${v:,.2f}", "Asking rent ($ per sq ft per year)"),
-            use_container_width=True,
-        )
-        types = sorted(set(area_costs["rent_type"]) - {"", "TODO"})
-        if types:
-            st.caption("Space type: " + "; ".join(types) + ". Market boundaries differ "
-                       f"from the {FOCUS_RADIUS_MILES}-mile areas. These are market "
-                       "rents, not kitchen prices, and sidebar filters don't change them.")
-        cost_source_caption("rent")
-    with b:
-        st.subheader("Cost of living")
-        fig = area_bar(area_costs["cost_of_living_index"], lambda v: f"{v:.1f}",
-                       "Regional Price Parity (US average = 100)")
-        # labels at the base of each bar so the US-average line never crosses them
-        fig.update_traces(textposition="inside", insidetextanchor="start")
-        fig.add_vline(x=100, line=dict(color=GRAY, dash="dot", width=2),
-                      annotation_text="US average", annotation_position="top")
-        fig.update_layout(margin=dict(t=30))
-        st.plotly_chart(fig, use_container_width=True)
-        st.caption("Metro-area figures (state figure for Texas). Sidebar filters "
-                   "don't change them.")
-        cost_source_caption("col")
+    st.subheader("Commercial rent per sq ft")
+    st.plotly_chart(rent_range_chart(area_costs), use_container_width=True)
+
+    st.subheader("Cost of living")
+    fig = area_bar(area_costs["cost_of_living_index"], lambda v: f"{v:.1f}",
+                   "Regional Price Parity (US average = 100)")
+    # labels at the base of each bar so the US-average line never crosses them
+    fig.update_traces(textposition="inside", insidetextanchor="start")
+    fig.add_vline(x=100, line=dict(color=GRAY, dash="dot", width=2),
+                  annotation_text="US average", annotation_position="top")
+    fig.update_layout(margin=dict(t=30))
+    st.plotly_chart(fig, use_container_width=True)
 
     st.subheader("Hourly rates: listed vs. cost-of-living adjusted")
     st.plotly_chart(rate_comparison(summaries), use_container_width=True)
-    saved = datetime.fromtimestamp(RAW_XLSX.stat().st_mtime)
-    years = sorted(set(area_costs["col_as_of_date"]) - {"", "TODO"})
-    st.caption(
-        f"Rates: Commissary Kitchen spreadsheet (file last saved {saved:%b %d, %Y}). "
-        f"Cost of living: BEA Regional Price Parities, {', '.join(years) or 'date TODO'}. "
-        "Adjusted rate = listed rate ÷ (index ÷ 100). One index is applied to every "
-        "kitchen in an area, including those just outside the official metro boundary."
-    )
 
     st.subheader(f"Kitchen costs: {FOCUS_AREAS[area]}")
     if by_area[area].empty:
@@ -814,6 +840,8 @@ def regions_page() -> None:
             st.info("No kitchens in the data yet.")
     else:
         region_table(by_area[area])
+
+    sources_and_notes(summaries)
 
 
 # ---------------------------------------------------------------------------

@@ -29,6 +29,7 @@ FOCUS_RADIUS_MILES = 50  # applies to every metro area below
 METRO_CENTERS = {  # downtown (latitude, longitude)
     "Boston": (42.3601, -71.0589),
     "New York City": (40.7128, -74.0060),
+    "Houston": (29.7604, -95.3698),
     "Chicago": (41.8781, -87.6298),
     "SF Bay Area": (37.7749, -122.4194),
 }
@@ -41,6 +42,7 @@ FALLBACK_CITIES = {
     "New York City": ("New York", [
         "New York", "Brooklyn", "Bronx", "Queens", "Staten Island", "Long Island City",
     ]),
+    "Houston": ("Texas", ["Houston"]),
     "Chicago": ("Illinois", ["Chicago", "Evanston", "Oak Park"]),
     "SF Bay Area": ("California", [
         "San Francisco", "Oakland", "Berkeley", "Emeryville", "San Jose",
@@ -48,11 +50,11 @@ FALLBACK_CITIES = {
     ]),
 }
 
-# Display order and page labels. Texas is the whole state, not a radius.
+# Display order and page labels.
 FOCUS_AREAS = {
     "Boston": "Boston (baseline)",
     "New York City": "Northeast: New York City",
-    "Texas": "South: Texas",
+    "Houston": "South: Houston",
     "Chicago": "Midwest: Chicago",
     "SF Bay Area": "West: SF Bay Area",
 }
@@ -202,6 +204,28 @@ def parse_monthly_rate(value) -> float:
     return min(rates) if rates else np.nan
 
 
+# "5 hour minimum", "4-hr min", "3 hr minimum". The text between the hours and
+# "min" may not mention a month: "20-hour monthly minimum" is a monthly
+# commitment, not a booking length.
+MIN_BOOKING_RE = re.compile(
+    r"(\d+(?:\.\d+)?)[\s-]*(?:hours?|hrs?)\b([^.;,\n]{0,12}?)\bmin(?:imum)?\b",
+    re.IGNORECASE,
+)
+MAX_BOOKING_MINIMUM_HOURS = 12  # larger numbers are membership minimums, not bookings
+
+
+def parse_min_booking_hours(*values) -> float:
+    """Smallest per-booking minimum (hours) found in the given texts, else NaN."""
+    text = " ".join(_text(v) for v in values)
+    hours = []
+    for number, gap in MIN_BOOKING_RE.findall(text):
+        if re.search(r"month|day|week|year", gap, re.IGNORECASE):
+            continue
+        hours.append(float(number))
+    hours = [h for h in hours if 0 < h <= MAX_BOOKING_MINIMUM_HOURS]
+    return min(hours) if hours else np.nan
+
+
 def find_url(value) -> str:
     match = re.search(r"https?://\S+", _text(value))
     return match.group(0) if match else ""
@@ -337,6 +361,10 @@ def clean_kitchens(raw: pd.DataFrame) -> pd.DataFrame:
     # Pricing
     df["hourly_rate_min"] = df["pricing_raw"].map(parse_hourly_rate)
     df["monthly_rate_min"] = df["pricing_raw"].map(parse_monthly_rate)
+    df["min_booking_hours"] = [
+        parse_min_booking_hours(p, l)
+        for p, l in zip(df["pricing_raw"], df["lease_details"])
+    ]
     df["pricing_link"] = df["pricing_raw"].map(find_url)
     has_text = df["pricing_raw"] != ""
     df["pricing_status"] = np.select(
@@ -418,7 +446,7 @@ def miles_between(lat, lon, center: tuple[float, float]):
 
 def assign_focus_region(df: pd.DataFrame) -> pd.DataFrame:
     """
-    Add `focus_region`: Texas by state; metros by distance from downtown (the
+    Add `focus_region`: metros by distance from downtown (the
     nearest one if a large radius makes two overlap); city names in the address
     for kitchens without coordinates; everything else is "Other".
     """
@@ -441,7 +469,6 @@ def assign_focus_region(df: pd.DataFrame) -> pd.DataFrame:
         )
         region[df["latitude"].isna() & (df["state"] == state) & in_city] = area
 
-    region[df["state"] == "Texas"] = "Texas"
     df["focus_region"] = region
     return df
 
@@ -461,9 +488,16 @@ def load_area_costs(path: Path = AREA_COSTS_CSV) -> pd.DataFrame:
         )
     costs = costs.set_index("area").reindex(list(FOCUS_AREAS)).fillna("")
 
-    for column in ("cost_of_living_index", "commercial_rent_per_sqft_year"):
+    for column in ("cost_of_living_index", "rent_low_per_sqft_year",
+                   "rent_high_per_sqft_year"):
         text = costs[column].str.strip().replace({"TODO": ""})
         costs[column] = pd.to_numeric(text.replace("", np.nan))  # typos raise
+
+    low, high = costs["rent_low_per_sqft_year"], costs["rent_high_per_sqft_year"]
+    if (low > high).any():
+        raise ValueError(f"{path.name}: a rent low is above its high")
+    # Midpoint of range; NaN unless both ends are filled in.
+    costs["rent_mid_per_sqft_year"] = (low + high) / 2
 
     for column in ("source", "source_url", "as_of_date"):
         parts = costs[column].str.split("|", n=1)
@@ -475,7 +509,8 @@ def load_area_costs(path: Path = AREA_COSTS_CSV) -> pd.DataFrame:
 def attach_area_costs(df: pd.DataFrame, costs: pd.DataFrame) -> pd.DataFrame:
     """Join area costs by focus_region and add the two cost measures."""
     df = df.copy()
-    for column in ("cost_of_living_index", "commercial_rent_per_sqft_year"):
+    for column in ("cost_of_living_index", "rent_low_per_sqft_year",
+                   "rent_high_per_sqft_year", "rent_mid_per_sqft_year"):
         df[column] = df["focus_region"].map(costs[column]).astype(float)
 
     # Rough: the listed sq ft is often the whole facility, not the rented space.

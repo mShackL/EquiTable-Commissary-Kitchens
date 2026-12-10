@@ -4,7 +4,7 @@ A three-page Streamlit dashboard for mapping and comparing commissary kitchens.
 
 - **Kitchen Map**: an interactive map of every kitchen. Hover over a pin to see a summary, or click it to see full details (pricing, size, lease terms, features, services, equipment, website). Below the map are a table of all matching kitchens and a CSV download.
 - **Insights & Compare**: kitchens by state, starting hourly rates, how common each feature, service, and lease option is, how pricing is published, data coverage, and a side-by-side comparison of up to 3 kitchens.
-- **Regions & Cost**: Boston (the baseline) against New York City, Texas, Chicago, and the San Francisco Bay Area. Pick a region to see its map, headline numbers, and kitchen cost table. Below that are a five-region comparison table and a "Cost & Standard of Living" section with commercial rent, cost of living, and listed vs. adjusted hourly rates.
+- **Regions & Cost**: Boston (the baseline) against New York City, Houston, Chicago, and the San Francisco Bay Area. Pick a region to see its map, headline numbers, and kitchen cost table. Below that are a five-region comparison table and a "Cost & Standard of Living" section with commercial rent ranges (midpoint marked), cost of living, and listed vs. adjusted hourly rates. All sources are in a collapsed "Sources & notes" section at the bottom of the page.
 
 The sidebar filters apply to all pages: state, search (name, city, or equipment), required features and services, lease options, and maximum hourly rate. The commercial rent and cost-of-living charts are area figures, so the filters don't change them.
 
@@ -14,7 +14,7 @@ The sidebar filters apply to all pages: state, search (name, city, or equipment)
 |---|---|
 | Boston (baseline) | within 50 miles of downtown Boston (includes some NH and RI kitchens) |
 | Northeast: New York City | within 50 miles of downtown Manhattan |
-| South: Texas | state is Texas (no kitchens in the data yet) |
+| South: Houston | within 50 miles of downtown Houston |
 | Midwest: Chicago | within 50 miles of downtown Chicago |
 | West: SF Bay Area | within 50 miles of downtown San Francisco (includes San Jose and Napa, not Sacramento) |
 
@@ -26,28 +26,32 @@ Everything else is "Other". To change the radius, edit `FOCUS_RADIUS_MILES` in `
 
 | Column | Contents |
 |---|---|
-| `cost_of_living_index` | BEA Regional Price Parity, all items (US = 100), for the metro area, or the state for Texas |
-| `commercial_rent_per_sqft_year` | average asking rent in dollars per sq ft per **year** |
+| `cost_of_living_index` | BEA Regional Price Parity, all items (US = 100), for the metro area |
+| `rent_low_per_sqft_year`, `rent_high_per_sqft_year` | low and high end of the rent range, in dollars per sq ft per **year** |
 | `rent_type` | the kind of space and lease basis behind the rent |
 | `source`, `source_url`, `as_of_date` | two entries each, separated by a vertical bar: cost of living first, then rent |
 
-Add a source and date for every number you enter. If there is no published figure, leave the number blank and write `TODO`; the charts show "No figure yet". Never fill in an estimate. After saving, press **C** in the app to clear the cache.
+Add a source and date for every number you enter. If there is no figure, leave the number blank and write `TODO`; the chart shows "No figure yet". Never fill in an estimate. After saving, press **C** in the app to clear the cache.
 
-Where to look:
+Where the current figures come from:
 
-- Cost of living: [BEA Regional Price Parities](https://www.bea.gov/data/prices-inflation/regional-price-parities-state-and-metro-area), also on FRED. The current values are for 2024. BEA's next annual release (2025 data) is scheduled for December 10, 2026.
-- Rent: [Cushman & Wakefield U.S. Industrial MarketBeat](https://assets.cushmanwakefield.com/-/media/cw/marketbeat-pdfs/2026/q3/us-reports/national/q32026usindustrialmarketbeat.pdf), published quarterly. The current values are Q3 2026 (preliminary).
+- Cost of living: [BEA Regional Price Parities](https://www.bea.gov/data/prices-inflation/regional-price-parities-state-and-metro-area), also on FRED. The values are for 2024. BEA's next annual release (2025 data) is scheduled for December 10, 2026.
+- Houston rent: low end from the Cushman & Wakefield Houston Retail MarketBeat, Q2 2026; high end from a Weitzman report via Bisnow, Class A small-shop space inside the 610 Loop ($50-70 per sq ft, date unverified). Links still TODO.
+- Other rent: ranges provided by the project team. **Still TODO:** the original source, link and date for those, and the type of space (`rent_type`) for every region. Fill these in before relying on comparisons between regions.
 
-Judgment calls in the current rent figures (all industrial, NNN, which excludes taxes, insurance, and maintenance):
-
-- **New York City** uses the "NY Outer Boroughs" market ($27.31). It does not cover Manhattan, Long Island, or New Jersey.
-- **SF Bay Area** has no single published figure. The file uses "Oakland/East Bay" ($14.80), the largest submarket. Others: San Francisco North Bay $14.03, San Jose $20.66, San Francisco Peninsula $25.68.
-- **Texas** is TODO because the report has no statewide figure. Its Texas markets are Austin $11.96, Dallas/Ft. Worth $9.76, San Antonio $8.85, El Paso $8.25, Houston $8.16.
+| Area | Rent range ($ per sq ft per year) | Midpoint of range |
+|---|---|---|
+| Boston | 25 to 46 | 35.50 |
+| New York City | 150 to 400 | 275 |
+| Houston | 21.52 to 70 | 45.76 |
+| Chicago | 15 to 85 | 50 |
+| SF Bay Area | 18 to 95.40 | 56.70 |
 
 ## How the cost measures are calculated
 
 - **Cost-of-living-adjusted hourly rate** = starting hourly rate ÷ (cost of living index ÷ 100). It expresses a local price in "national average" dollars. For example, with an index of 110, a $33/hour kitchen is $33 ÷ 1.10 = $30/hour. Kitchens in "Other" have no adjusted rate.
-- **Rough monthly cost per sq ft** = starting monthly rate ÷ smallest listed sq ft, only when both exist. It is rough because many listings give the size of the whole facility, not the rented space. It is per month, while the commercial rent chart is per year, and the two should not be compared directly.
+- **Midpoint of range** = (rent low + rent high) ÷ 2. It is used wherever a single rent number is needed (`rent_mid_per_sqft_year`). It is not an average of actual rents.
+- **Rough monthly cost per sq ft** = starting monthly rate ÷ smallest listed sq ft, only when both exist. It is rough because many listings give the size of the whole facility, not the rented space. It is per month, while the commercial rent ranges are per year, and the two should not be compared directly.
 
 ## Folder layout
 
@@ -93,6 +97,6 @@ If an address can't be found, the script prints it. To place it on the map, add 
 - **Starting hourly rate**: the lowest `$X/hour` (or `/hr`, `per hour`) amount in *Pricing Rate*. For example, "$20-$30/hour" becomes $20.
 - **Starting monthly rate**: the lowest `$X/month` amount in *Pricing Rate*. Amounts under $150 are skipped because they are usually membership or storage fees.
 - **Features / Services / Lease options**: keyword matches in the *Features*, *Additional Services*, and *Lease / Lease Details* columns. A kitchen only counts as having a feature if its listing mentions it.
-- **Duplicates**: rows with the same name and address are merged, keeping the most complete row. The current file has one such duplicate, so 166 rows become 165 kitchens.
+- **Duplicates**: rows with the same name and address are merged, keeping the most complete row. The current file has one such duplicate, so 202 rows become 201 kitchens.
 
 The original text is always shown in the kitchen detail panel, so you can check the parsed values against it.
